@@ -95,14 +95,25 @@ if __name__ == "__main__":
                 return logging.INFO
             return logging.NOTSET
 
-    # handle input parameters
     # NOTE: parser output is shown via message box
-    # we also need a dummy invisible window for the parser
-    root = tk.Tk()
-    root.overrideredirect(True)
-    root.withdraw()
-    set_root_icon(root, resource_path("icons/pickaxe.ico"))
-    root.update()
+    # we also need a dummy invisible window for the parser.
+    # In web mode we avoid creating a real Tk() root: it needs an X display,
+    # and the headless container has no reliable X server. The root is only
+    # used for the argument parser and immediately destroyed below.
+    _web_mode = "--web" in sys.argv
+    if _web_mode:
+        class _DummyRoot:
+            def overrideredirect(self, *a, **k): pass
+            def withdraw(self, *a, **k): pass
+            def update(self, *a, **k): pass
+            def destroy(self, *a, **k): pass
+        root = _DummyRoot()
+    else:
+        root = tk.Tk()
+        root.overrideredirect(True)
+        root.withdraw()
+        set_root_icon(root, resource_path("icons/pickaxe.ico"))
+        root.update()
     parser = Parser(
         SELF_PATH.name,
         description="A program that allows you to mine timed drops on Twitch.",

@@ -86,6 +86,68 @@ def write_inventory_cache():
 async def main():
     from settings import Settings
     from settings import Settings as SettingsBase
+
+    # Headless miner must not touch X11: importing the real gui.py creates a
+    # Tk() root and pystray connects to $DISPLAY at import time. When the
+    # container's Xvfb dies (e.g. after a self-restart), every miner then
+    # crashes at startup with "Can't connect to display :152". Inject a
+    # no-op GUI before importing twitch so miners are display-independent.
+    import types
+    import asyncio as _asyncio
+
+    class _Noop:
+        def __getattr__(self, name):
+            # Return a callable that is also awaitable-safe no-op.
+            def _f(*a, **k):
+                return None
+            return _f
+        def update(self, *a, **k): return None
+        def clear(self, *a, **k): return None
+        def clear_watching(self, *a, **k): return None
+        def set_watching(self, *a, **k): return None
+        def get_selection(self, *a, **k): return None
+        def change_icon(self, *a, **k): return None
+        def minute_almost_done(self, *a, **k): return None
+        def stop_timer(self, *a, **k): return None
+        async def add_campaign(self, *a, **k): return None
+        def invalidate_button(self, *a, **k): return None
+
+    class _DummyGUI:
+        def __init__(self, twitch):
+            self.status = _Noop()
+            self.progress = _Noop()
+            self.channels = _Noop()
+            self.inv = _Noop()
+            self.tray = _Noop()
+            self.print = lambda *a, **k: None
+            self.save = lambda *a, **k: None
+            self.set_games = lambda *a, **k: None
+            self.clear_drop = lambda *a, **k: None
+            self.prevent_close = lambda *a, **k: None
+            self.start = lambda *a, **k: None
+            self.close = lambda *a, **k: 0
+            self.display_drop = lambda *a, **k: None
+            self.close_requested = _asyncio.Event()
+            self.help = _Noop()
+            self.login = _Noop()
+            self.websockets = _Noop()
+
+        async def wait_until_closed(self):
+            await self.close_requested.wait()
+
+        async def coro_unless_closed(self, coro):
+            return await coro
+
+    # Pre-seed 'gui' so 'from gui import GUIManager' (inside twitch.py) gets
+    # our stub. pystray is never imported at all.
+    if "gui" not in sys.modules:
+        _gui_stub = types.ModuleType("gui")
+        _gui_stub.GUIManager = _DummyGUI
+        _gui_stub.ChannelList = _Noop
+        _gui_stub.LoginForm = _Noop
+        _gui_stub.WebsocketStatus = _Noop
+        sys.modules["gui"] = _gui_stub
+
     from twitch import Twitch
     from dataclasses import dataclass
     # Must be the same class twitch.py uses, otherwise our update_minutes patch
