@@ -96,11 +96,12 @@ async def main():
     import asyncio as _asyncio
 
     class _Noop:
+        def __call__(self, *a, **k):
+            return None
         def __getattr__(self, name):
-            # Return a callable that is also awaitable-safe no-op.
-            def _f(*a, **k):
-                return None
-            return _f
+            # Return a child that is itself callable and chainable, so
+            # gui.help._invalidate_button.config(...) works without a real Tk.
+            return _Noop()
         def update(self, *a, **k): return None
         def clear(self, *a, **k): return None
         def clear_watching(self, *a, **k): return None
@@ -109,6 +110,7 @@ async def main():
         def change_icon(self, *a, **k): return None
         def minute_almost_done(self, *a, **k): return None
         def stop_timer(self, *a, **k): return None
+        def config(self, *a, **k): return None
         async def add_campaign(self, *a, **k): return None
         def invalidate_button(self, *a, **k): return None
 
@@ -127,13 +129,21 @@ async def main():
             self.start = lambda *a, **k: None
             self.close = lambda *a, **k: 0
             self.display_drop = lambda *a, **k: None
-            self.close_requested = _asyncio.Event()
+            # close_requested must behave like the real GUIManager @property:
+            # twitch.py does `if self.gui.close_requested:` — a truthy object
+            # here raises ExitRequest and kills the miner.
+            self._close_event = _asyncio.Event()
+            self._closed = False
             self.help = _Noop()
             self.login = _Noop()
             self.websockets = _Noop()
 
+        @property
+        def close_requested(self):
+            return self._closed
+
         async def wait_until_closed(self):
-            await self.close_requested.wait()
+            await self._close_event.wait()
 
         async def coro_unless_closed(self, coro):
             return await coro
