@@ -12,6 +12,7 @@ import io
 import json
 import logging
 import os
+import secrets
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
@@ -26,6 +27,14 @@ DATA_DIR = PROJECT_ROOT / "data"
 CONFIG_PATH = DATA_DIR / "telegram_config.json"
 TOKEN_PATH = DATA_DIR / ".telegram_token"
 IMAGE_CACHE_DIR = DATA_DIR / "telegram_image_cache"
+# Incidencias reportadas por usuarios (ver tools/reports.py)
+REPORTS_DIR = DATA_DIR / "reports"
+REPORT_PENDING = REPORTS_DIR / "pending"
+REPORT_RESOLVED = REPORTS_DIR / "resolved"
+REPORT_IMAGES = REPORTS_DIR / "images"
+REPORT_DRAFTS = REPORTS_DIR / "drafts.json"
+MAX_REPORT_PHOTOS = 4
+MAX_REPORT_PHOTO_BYTES = 12 * 1024 * 1024
 
 IMG_W, IMG_H = 600, 800
 HTTP_UA = (
@@ -35,6 +44,7 @@ HTTP_UA = (
 
 DEFAULT_CONFIG = {"enabled": False, "drop_message": "🎉 Drop conseguido con Drop Miner", "bot_username": ""}
 API = "https://api.telegram.org/bot{token}/{method}"
+FILE_API = "https://api.telegram.org/file/bot{token}/{path}"
 
 
 def _load_json(path: Path, default: dict) -> dict:
@@ -85,6 +95,54 @@ def set_token(token: str) -> None:
         os.chmod(TOKEN_PATH, 0o600)
     except Exception:
         pass
+
+
+# ── Incidencias (reportes de usuarios) ──────────────────────────────────────
+
+def _ensure_report_dirs() -> None:
+    for d in (REPORTS_DIR, REPORT_PENDING, REPORT_RESOLVED, REPORT_IMAGES):
+        d.mkdir(parents=True, exist_ok=True)
+
+
+def _read_drafts() -> dict:
+    return _load_json(REPORT_DRAFTS, {})
+
+
+def _write_drafts(drafts: dict) -> None:
+    _ensure_report_dirs()
+    tmp = REPORT_DRAFTS.with_name("drafts.json.tmp")
+    tmp.write_text(json.dumps(drafts, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(REPORT_DRAFTS)
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def save_report(draft: dict) -> dict:
+    """Persist a finished report as <id>.json in data/reports/pending/."""
+    _ensure_report_dirs()
+    uid = draft.get("user_id", 0)
+    rid = "r" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S") + \
+          "_" + str(uid) + "_" + secrets.token_hex(2)
+    report = {
+        "id": rid,
+        "status": "pending",
+        "user_id": uid,
+        "username": draft.get("username") or "",
+        "display_name": draft.get("display_name") or "",
+        "chat_id": draft.get("chat_id"),
+        "created_at": _now_iso(),
+        "text": "\n".join(x for x in (draft.get("text") or []) if x).strip(),
+        "photos": list(draft.get("photos") or []),
+        "source": "telegram",
+    }
+    path = REPORT_PENDING / f"{rid}.json"
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(path)
+    logger.info("Telegram report %s saved from user %s", rid, uid)
+    return report
 
 
 def progress_bar(pct: int | float, width: int = 10) -> str:
@@ -386,6 +444,123 @@ class TelegramBot:
         else:
             await self.send_message(int(chat_id), caption)
 
+    async def _download_report_image(self, file_id: str, target: Path) -> bool:
+        """Download a Telegram photo/document and store a light JPEG copy."""
+        info = await self._api("getFile", data={"file_id": file_id})
+        if not info or not info.get("file_path"):
+            return False
+        url = FILE_API.format(token=self.token, path=info["file_path"])
+        try:
+            async with self._session.get(url, timeout=aiohttp.ClientTimeout(total=60)) as resp:
+                if resp.status != 200:
+                    return False
+                raw = await resp.read()
+            if len(raw) > MAX_REPORT_PHOTO_BYTES:
+                return False
+            img = Image.open(io.BytesIO(raw))
+            img = ImageOps.exif_transpose(img).convert("RGB")
+            img.thumbnail((1600, 1600))
+            img.save(target, "JPEG", quality=85)
+            return True
+        except Exception as exc:
+            logger.warning("Report image download failed: %s", exc)
+            return False
+
+    async def _report_add_images(self, draft: dict, images: list) -> int:
+        """Store up to MAX_REPORT_PHOTOS images; return how many were added."""
+        _ensure_report_dirs()
+        added = 0
+        for item in images:
+            if len(draft.get("photos") or []) >= MAX_REPORT_PHOTOS:
+                break
+            rid_base = "r" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
+            name = f"{rid_base}_{draft.get('user_id', 0)}_{secrets.token_hex(2)}.jpg"
+            if await self._download_report_image(str(item.get("file_id")), REPORT_IMAGES / name):
+                draft.setdefault("photos", []).append(name)
+                added += 1
+        return added
+
+    async def _handle_report_flow(self, text: str, message: dict, user: dict,
+                                  chat_id: int, settings: dict) -> bool:
+        """Handle /report, /done, /cancel and in-progress report messages.
+        Returns True when the message was consumed by the report flow."""
+        drafts = _read_drafts()
+        key = str(user["id"])
+        command = text.split()[0].lower() if text else ""
+
+        if command in ("/report", "/incidencia"):
+            rest = text[len(command):].strip()
+            drafts[key] = {
+                "user_id": user["id"],
+                "username": settings.get("telegram_username") or "",
+                "display_name": user.get("display_name") or user["username"],
+                "chat_id": chat_id,
+                "text": [rest] if rest else [],
+                "photos": [],
+                "created_at": _now_iso(),
+            }
+            _write_drafts(drafts)
+            await self.send_message(chat_id,
+                "<b>Modo incidencia activo.</b>\n"
+                "Envía la descripción del problema y hasta 4 capturas de pantalla "
+                "(fotos o archivos de imagen).\n"
+                "Termina con /done para registrar la incidencia o /cancel para descartarla.")
+            return True
+
+        if command in ("/cancel", "/cancelar"):
+            if key in drafts:
+                drafts.pop(key, None)
+                _write_drafts(drafts)
+                await self.send_message(chat_id, "Incidencia descartada.")
+            else:
+                await self.send_message(chat_id, "No hay ninguna incidencia en curso.")
+            return True
+
+        if command in ("/done", "/enviar", "/finalizar"):
+            draft = drafts.pop(key, None)
+            if draft is None:
+                await self.send_message(chat_id, "No hay ninguna incidencia en curso.")
+                return True
+            _write_drafts(drafts)
+            if not (draft.get("text") or draft.get("photos")):
+                await self.send_message(chat_id, "La incidencia está vacía. Nada registrado.")
+                return True
+            report = save_report(draft)
+            await self.send_message(chat_id,
+                f"<b>Incidencia {html.escape(report['id'])} registrada.</b>\n"
+                f"Texto: {'sí' if report['text'] else 'no'} · "
+                f"Capturas: {len(report['photos'])}\n"
+                "El equipo la revisará en la próxima sesión.")
+            return True
+
+        if key not in drafts:
+            return False
+
+        # In-progress report: append text, caption and images.
+        draft = drafts[key]
+        caption = (message.get("caption") or "").strip()
+        if text:
+            draft.setdefault("text", []).append(text)
+        elif caption:
+            draft.setdefault("text", []).append(caption)
+        images = []
+        if message.get("photo"):
+            images.extend(message["photo"])
+        doc = message.get("document") or {}
+        if doc and str(doc.get("mime_type") or "").startswith("image/"):
+            images.append(doc)
+        added = await self._report_add_images(draft, images)
+        _write_drafts(drafts)
+        bits = []
+        if text or caption:
+            bits.append("texto añadido")
+        if added:
+            bits.append(f"{added} captura(s) guardada(s)")
+        if not bits:
+            bits.append("mensaje recibido (sin contenido aprovechable)")
+        await self.send_message(chat_id, "Incidencia actualizada: " + ", ".join(bits) + ". /done para enviar.")
+        return True
+
     def _find_user(self, from_user: dict) -> Optional[dict]:
         uid = str(from_user.get("id", ""))
         username = (from_user.get("username") or "").lstrip("@").lower()
@@ -414,7 +589,8 @@ class TelegramBot:
         from_user = message.get("from") or {}
         chat_id = chat.get("id")
         text = (message.get("text") or "").strip()
-        if not chat_id or not text:
+        has_media = bool(message.get("photo") or message.get("document"))
+        if not chat_id or (not text and not has_media):
             return
 
         user = self._find_user(from_user)
@@ -436,13 +612,29 @@ class TelegramBot:
         if changed:
             _write_user_settings(self.user_manager, user["id"], settings)
 
+        # Incidencias: /report, capturas, /done, /cancel.
+        try:
+            if await self._handle_report_flow(text, message, user, chat_id, settings):
+                return
+        except Exception as exc:
+            logger.warning("Telegram report flow error: %s", exc)
+            await self.send_message(chat_id, "Error al procesar la incidencia. Inténtalo de nuevo.")
+
+        if not text:
+            return
         command = text.split()[0].lower()
         if command == "/start":
             await self.send_message(chat_id,
                 f"Linked as <b>{html.escape(user.get('display_name') or user['username'])}</b>.\n"
                 "Use /stats to see your campaign progress.")
         elif command == "/help":
-            await self.send_message(chat_id, "<b>Commands</b>\n/stats - campaign progress\n/help - this message")
+            await self.send_message(chat_id,
+                "<b>Commands</b>\n"
+                "/stats - campaign progress\n"
+                "/report - report an issue (text + screenshots)\n"
+                "/done - submit the report\n"
+                "/cancel - discard the report\n"
+                "/help - this message")
         elif command in ("/stats", "/status"):
             await self._send_status(user["id"], chat_id)
 
