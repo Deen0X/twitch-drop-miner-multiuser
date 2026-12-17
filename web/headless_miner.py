@@ -158,6 +158,17 @@ async def main():
         _gui_stub.WebsocketStatus = _Noop
         sys.modules["gui"] = _gui_stub
 
+    # All miners start at once and upstream json_save() writes a fixed
+    # lang/English.json.new, causing a FileNotFoundError race. Use a unique
+    # temp name per process; concurrent writes of identical content are safe.
+    import utils as _utils
+    def _json_save_unique(path, contents, *, sort=False):
+        tmp = path.with_name(f"{path.name}.new.{os.getpid()}.{time.time_ns()}")
+        with tmp.open('w', encoding='utf8') as fh:
+            json.dump(contents, fh, default=_utils._serialize, sort_keys=sort, indent=4)
+        tmp.replace(path)
+    _utils.json_save = _json_save_unique
+
     from twitch import Twitch
     from dataclasses import dataclass
     # Must be the same class twitch.py uses, otherwise our update_minutes patch
